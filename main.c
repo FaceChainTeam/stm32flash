@@ -89,6 +89,8 @@ char		*filename;
 char		*gpio_seq	= NULL;
 uint32_t	start_addr	= 0;
 uint32_t	readwrite_len	= 0;
+serial_baud_t	prewrite_baud	= SERIAL_BAUD_INVALID;
+const char	*prewrite_data	= NULL;
 
 /* functions */
 int  parse_options(int argc, char *argv[]);
@@ -306,6 +308,48 @@ int main(int argc, char* argv[]) {
 	if (port_open(&port_opts, &port) != PORT_ERR_OK) {
 		fprintf(stderr, "Failed to open port: %s\n", port_opts.device);
 		goto close;
+	}
+
+	if (prewrite_baud != SERIAL_BAUD_INVALID) {
+		struct port_options prewrite_opts = port_opts;
+		unsigned int prewrite_len = strlen(prewrite_data);
+
+		if (!(port->flags & PORT_BYTE)) {
+			fprintf(stderr, "Pre-write is only supported on UART interfaces\n");
+			goto close;
+		}
+
+		prewrite_opts.baudRate = prewrite_baud;
+		if (port->close(port) != PORT_ERR_OK) {
+			fprintf(stderr, "Failed to close port before pre-write\n");
+			port = NULL;
+			goto close;
+		}
+		port = NULL;
+
+		if (port_open(&prewrite_opts, &port) != PORT_ERR_OK) {
+			fprintf(stderr, "Failed to open port for pre-write: %s\n", port_opts.device);
+			goto close;
+		}
+		fprintf(diag, "Pre-write    : \"%s\" at %u bps\n",
+			prewrite_data, serial_get_baud_int(prewrite_baud));
+		if (port->write(port, (void *)prewrite_data, prewrite_len) != PORT_ERR_OK) {
+			fprintf(stderr, "Failed to send pre-write data\n");
+			goto close;
+		}
+		port->flush(port);
+
+		if (port->close(port) != PORT_ERR_OK) {
+			fprintf(stderr, "Failed to close port after pre-write\n");
+			port = NULL;
+			goto close;
+		}
+		port = NULL;
+
+		if (port_open(&port_opts, &port) != PORT_ERR_OK) {
+			fprintf(stderr, "Failed to re-open port after pre-write: %s\n", port_opts.device);
+			goto close;
+		}
 	}
 
 	fprintf(diag, "Interface %s: %s\n", port->name, port->get_cfg_str(port));
@@ -667,7 +711,7 @@ int parse_options(int argc, char *argv[])
 	int c;
 	char *pLen;
 
-	while ((c = getopt(argc, argv, "a:b:m:r:w:e:vn:g:jkfcChuos:S:F:i:R")) != -1) {
+	while ((c = getopt(argc, argv, "a:b:m:r:w:e:vn:g:jkfcChuos:S:F:i:RB:P:")) != -1) {
 		switch(c) {
 			case 'a':
 				port_opts.bus_addr = strtoul(optarg, NULL, 0);
@@ -682,6 +726,19 @@ int parse_options(int argc, char *argv[])
 						fprintf(stderr, " %d\n", serial_get_baud_int(baudrate));
 					return 1;
 				}
+				break;
+			case 'B':
+				prewrite_baud = serial_get_baud(strtoul(optarg, NULL, 0));
+				if (prewrite_baud == SERIAL_BAUD_INVALID) {
+					serial_baud_t baudrate;
+					fprintf(stderr,	"Invalid baud rate, valid options are:\n");
+					for (baudrate = SERIAL_BAUD_1200; baudrate != SERIAL_BAUD_INVALID; ++baudrate)
+						fprintf(stderr, " %d\n", serial_get_baud_int(baudrate));
+					return 1;
+				}
+				break;
+			case 'P':
+				prewrite_data = optarg;
 				break;
 
 			case 'm':
@@ -872,6 +929,18 @@ int parse_options(int argc, char *argv[])
 		show_help(argv[0]);
 		return 1;
 	}
+	if (prewrite_baud != SERIAL_BAUD_INVALID && action != ACT_WRITE) {
+		fprintf(stderr, "ERROR: Invalid usage, -B is only valid when writing\n");
+		show_help(argv[0]);
+		return 1;
+	}
+	if (prewrite_data && prewrite_baud == SERIAL_BAUD_INVALID) {
+		fprintf(stderr, "ERROR: Invalid usage, -P requires -B <baudrate>\n");
+		show_help(argv[0]);
+		return 1;
+	}
+	if (prewrite_baud != SERIAL_BAUD_INVALID && !prewrite_data)
+		prewrite_data = "Bootloader";
 
 	return 0;
 }
@@ -881,6 +950,8 @@ void show_help(char *name) {
 		"Usage: %s [-bvngfhc] [-[rw] filename] [tty_device | i2c_device]\n"
 		"	-a bus_address	Bus address (e.g. for I2C port)\n"
 		"	-b rate		Baud rate (default 57600)\n"
+		"	-B rate		Baud rate used for pre-write before flashing\n"
+		"	-P text		Pre-write text sent before flashing (default: Bootloader)\n"
 		"	-m mode		Serial port mode (default 8e1)\n"
 		"	-r filename	Read flash to file (or - stdout)\n"
 		"	-w filename	Write flash from file (or - stdout)\n"
@@ -902,6 +973,7 @@ void show_help(char *name) {
 		"	-c		Resume the connection (don't send initial INIT)\n"
 		"			*Baud rate must be kept the same as the first init*\n"
 		"			This is useful if the reset fails\n"
+		"			-B/-P are only valid with -w and UART interfaces\n"
 		"	-R		Reset device at exit.\n"
 		"	-i GPIO_string	GPIO sequence to enter/exit bootloader mode\n"
 		"			GPIO_string=[entry_seq][:[exit_seq]]\n"
@@ -954,4 +1026,3 @@ void show_help(char *name) {
 		name
 	);
 }
-
